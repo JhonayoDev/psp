@@ -1,0 +1,273 @@
+# PSP Factory
+
+Convierte ROMs de GBA, juegos de PS1 y vídeos a un formato que la PSP entiende,
+y deja los juegos de GBA listos para que **psp5** muestre título, carátula y la
+pestaña correcta.
+
+El trabajo pesado ocurre en Docker. En el host solo se ejecuta
+`psp_factory.sh` y, al final, un pequeño post-procesador que adapta los paquetes
+de GBA a psp5.
+
+## Requisitos
+
+- Linux con Bash 4+, `find`, `mapfile` y GNU coreutils (`cp -rT`).
+- Docker.
+- PSP con **ARK-4** o **ARK-5**, cable USB y memory stick.
+- psp5 instalado como app (`PSP/GAME/PSP5`) o como launcher de ARK.
+
+La primera vez, el script construye la imagen `psp-factory` si no existe. Esa
+imagen ya trae Python, Pillow, gba2psp, pop-fe, ffmpeg y TempGBA.
+
+## Estructura
+
+```text
+psp/
+├── Dockerfile
+├── psp_factory.sh
+├── psp_exchange/          # entrada/salida (no se versiona)
+└── tools/
+    ├── psp5_compat.py     # adapta los paquetes de GBA a psp5
+    └── psp5_titles.json   # títulos amigables por carpeta o código de juego
+```
+
+`psp_exchange/` es el único directorio que necesitas crear a mano. El script
+usa `psp_exchange/` del directorio desde el que lo ejecutas, así que créalo
+ahí (lo normal es ejecutar el script desde la raíz del proyecto).
+
+## Uso rápido
+
+```bash
+mkdir -p psp_exchange
+cp /ruta/mi-juego.gba psp_exchange/
+./psp_factory.sh
+```
+
+El script muestra los archivos de `psp_exchange/`, pide elegir uno y luego
+pregunta:
+
+1. Si quieres reconstruir la imagen Docker (normalmente `n`).
+2. Si quieres añadir imágenes personalizadas (GBA).
+3. Un título opcional para psp5 (vacío = automático).
+4. Al terminar, si detecta la PSP montada, si quieres copiar el juego a
+   `PSP/GAME` y marcarlo como Juego en psp5.
+
+## Formatos y flujo
+
+### GBA (`.gba`)
+
+1. `gba2psp` crea en `psp_exchange/` una carpeta con el nombre del ROM y su
+   código (por ejemplo `POKEMON EMERBPES`). Dentro van `EBOOT.PBP` (TempGBA),
+   `PBOOT.PBP` (metadatos), `roms/game.gba`, etc.
+2. `tools/psp5_compat.py` adapta el paquete para psp5:
+   - escribe el título real en el `PARAM.SFO` de `EBOOT.PBP` y `PBOOT.PBP`;
+   - incrusta en `EBOOT.PBP` una `ICON0` de 144×80 (icono sobre el fondo) y la
+     `PIC0`/`PIC1` del `PBOOT`;
+   - si el `PBOOT` no tiene `PIC1`, genera un fondo a partir del icono;
+   - **no toca** `DATA.PSP` ni `DATA.PSAR`;
+   - mantiene `CATEGORY=MG`, que es lo que psp5 necesita para lanzarlo como
+     homebrew;
+   - es idempotente: ejecutarlo otra vez deja los mismos bytes.
+3. Si aceptas el prompt final, el script copia la carpeta a
+   `PSP/GAME/<carpeta>/` y añade `<carpeta>` a `PSP5/moved.txt`.
+
+No renombres la carpeta generada: psp5 usa su nombre como clave para la
+carátula (`PSP5/covers/<carpeta>.ico/.bg`) y para `moved.txt`.
+
+### PS1 (`.bin`, `.cue`)
+
+`pop-fe` genera la carpeta del juego en `psp_exchange/`. Cópiala a
+`PSP/GAME/`. Estos juegos tienen `CATEGORY=ME`, así que psp5 los muestra como
+**PS1** y los lanza por POPS.
+
+### Vídeo (`.mp4`, `.mkv`)
+
+`ffmpeg` genera un MP4 480×272 y una miniatura `.thm`. Copia el MP4 a
+`MP_ROOT/100MNV01/` y renómbralo como `M4V00001.MP4` (o `M4V00002`, etc.).
+
+## Compatibilidad con psp5
+
+psp5 tiene varias particularidades que obligaron a este post-procesado:
+
+- Solo busca juegos en `PSP/GAME/<carpeta>/EBOOT.PBP` y en `ISO/`.
+- **No lee `PBOOT.PBP`**; gba2psp guarda ahí el título y las imágenes.
+- Si el `TITLE` del `EBOOT` está vacío, psp5 reemplaza el nombre de la carpeta
+  con esa cadena vacía.
+- `CATEGORY=MG` se clasifica como homebrew y aparece en **Apps**.
+- La etiqueta “APP” está fijada por tipo en `src/ui.c` (`ENTRY_HOMEBREW`);
+  “PS1” es `ENTRY_POPS`. No es configurable; cambiarla requeriría un fork de
+  psp5, que no se mantiene en este proyecto.
+
+Por eso el post-procesador escribe el título y el arte **dentro del EBOOT** y
+deja que la pestaña Juegos se resuelva con `PSP5/moved.txt`.
+
+### Pestaña Juegos
+
+Un juego de GBA aparece en **Apps** por defecto. Para pasarlo a **Juegos**:
+
+- seleccionarlo y pulsar **□** (opción de mover a la otra pestaña), o
+- añadir el nombre exacto de la carpeta a `PSP5/moved.txt` y reiniciar psp5.
+
+`moved.txt` se lee al arrancar. Si el script instaló el juego y escribió la
+clave, reinicia psp5 (o el PSP) para que lo detecte. Si copiaste a mano y no
+pulsaste □, se quedará en Apps.
+
+### Etiqueta APP / PS1
+
+- GBA → `CATEGORY=MG` → `ENTRY_HOMEBREW` → **APP**.
+- PS1 → `CATEGORY=ME` → `ENTRY_POPS` → **PS1**.
+- PSP ISO → `ENTRY_ISO` → **PSP**.
+
+“APP” no significa que esté mal: significa que se ejecuta como homebrew (en
+este caso, a través de TempGBA). El juego sigue apareciendo en Juegos con su
+título y carátula. Cambiar esa etiqueta a “GBA” requeriría modificar psp5 y
+recompilarlo en cada actualización; no se hace en este proyecto.
+
+## Dónde va cada cosa en la PSP
+
+| Contenido | Ruta en la memory stick |
+|---|---|
+| GBA, homebrew, PSN y PS1 | `PSP/GAME/<carpeta>/` |
+| PSP ISO/CSO/ZSO | `ISO/` (máximo una subcarpeta) |
+| Vídeo MP4 | `MP_ROOT/100MNV01/` |
+| Música | `MUSIC/` |
+
+## Instalación automática en la PSP
+
+Al terminar de adaptar un GBA, si el script detecta la PSP montada (o si
+defines `PSP_ROOT`), ofrece:
+
+```text
+¿Copiar a PSP/GAME y marcarlo como Juego en psp5? [s/N]
+```
+
+Si aceptas:
+
+1. Copia `psp_exchange/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>` con `cp -rT`
+   (fusiona el contenido; no elimina archivos que ya estén en el destino y no
+   formen parte del paquete).
+2. Añade `<carpeta>` a `<PSP>/PSP5/moved.txt` si no estaba.
+3. Ejecuta `sync`.
+
+Después hay que reiniciar psp5 para que relea `moved.txt` y vuelva a escanear.
+
+Para forzar la ruta de montaje:
+
+```bash
+PSP_ROOT=/run/media/jhonayo/PSP ./psp_factory.sh
+```
+
+En psp5, el modo USB se activa con **△ → Power and USB → USB mode** y se sale
+con **○**.
+
+## Títulos personalizados
+
+`tools/psp5_titles.json` permite fijar títulos por **carpeta** o por **código
+de 4 caracteres** del juego:
+
+```json
+{
+  "BPES": "Pokemon - Emerald",
+  "POKEMON EMERBPES": "Pokemon Esmeralda",
+  "Mi Juego GBA": "Mi Juego"
+}
+```
+
+Prioridad del título:
+
+1. `--title` o el prompt del script.
+2. `tools/psp5_titles.json` (primero por carpeta, luego por código).
+3. Cabecera del ROM (`0xA0`, 12 bytes).
+4. Nombre de la carpeta sin los últimos 4 caracteres (el código), o el nombre
+   completo si no hay código.
+
+También puedes ejecutar el post-procesador a mano:
+
+```bash
+python3 tools/psp5_compat.py psp_exchange/<carpeta> --title "Mi título"
+```
+
+Si no tienes Pillow en el host, ejecútalo dentro de la imagen:
+
+```bash
+docker run --rm \
+  -v "$PWD/psp_exchange:/app/exchange" \
+  -v "$PWD:/app/factory:ro" \
+  psp-factory python3 /app/factory/tools/psp5_compat.py \
+  "/app/exchange/<carpeta>"
+```
+
+## Actualizar psp5
+
+Actualizar psp5 es volver a copiar el `PSP` del zip nuevo (y
+`ARK_LAUNCHER/VBOOT.PBP` si lo usas como launcher). **No se tocan** los juegos
+de `PSP/GAME/<carpeta>`, `PSP5/covers` ni `PSP5/moved.txt`: los ajustes y las
+carátulas se conservan.
+
+Antes de actualizar, por si acaso, respalda:
+
+- `PSP5/moved.txt`
+- `PSP5/covers/`
+- `PSP/GAME/PSP5/EBOOT.PBP`
+- `PSP/SAVEDATA/ARK_01234/VBOOT.PBP`
+- conserva `PSP/SAVEDATA/ARK_01234/VBOOT_ARKMENU.PBP`
+
+Nuestros cambios en los juegos (títulos y arte dentro de `EBOOT`/`PBOOT`) y el
+factory son independientes de la versión de psp5. Si una versión futura cambia
+el formato de `moved.txt` o de las covers, habría que adaptar el factory; el
+título y el arte incrustados seguirían funcionando. En el peor caso, vuelve a
+pulsar □ y regenera las covers.
+
+Tras actualizar, si las imágenes se ven mal: **△ → psp5 → Clear image cache**.
+
+## Solución de problemas
+
+- **`Unable to find image 'psp-factory'`**: la imagen no existe. El script la
+  construye sola; si falla, revisa Docker y la red, o ejecuta
+  `docker build -t psp-factory .`.
+- **El juego no aparece en psp5**: comprueba que esté en `PSP/GAME/<carpeta>/`
+  con `EBOOT.PBP`, o en `ISO/` si es un ISO/CSO/ZSO. Los ISO solo pueden estar
+  una subcarpeta dentro de `ISO/`.
+- **Aparece en Apps y no en Juegos**: pulsa □ o añade la carpeta a
+  `PSP5/moved.txt` y reinicia psp5.
+- **Sale sin título o sin carátula**: borra `PSP5/cache` (incluye
+  `cache/list.bin`) y reinicia psp5. Si usas covers propias, revisa que el
+  nombre coincida con la carpeta; las covers de `PSP5/covers` tienen prioridad
+  sobre el arte incrustado, así que si cambiaste el EBOOT y sigue saliendo la
+  antigua, borra `PSP5/covers/<carpeta>.ico` y `.bg` (o usa Clear image cache
+  para la caché).
+- **El juego no arranca**: el post-procesador conserva `DATA.PSP` y `DATA.PSAR`,
+  pero si algo falla, vuelve a generar el paquete desde el ROM o restaura el
+  `EBOOT.PBP` original desde tu respaldo.
+- **Archivos de `psp_exchange` propiedad de root**: el contenedor escribe como
+  root. Corrige con `sudo chown -R "$USER:$USER" psp_exchange`.
+- **No detecta la PSP**: compruébala montada y que exista `<PSP>/PSP/GAME`, o
+  define `PSP_ROOT`. En psp5, activa USB con △ → Power and USB.
+
+## Verificación y desarrollo
+
+```bash
+bash -n psp_factory.sh
+python3 -m py_compile tools/psp5_compat.py
+```
+
+Prueba el post-procesador sobre una carpeta generada:
+
+```bash
+python3 tools/psp5_compat.py psp_exchange/<carpeta>
+python3 tools/psp5_compat.py psp_exchange/<carpeta>   # idempotente
+```
+
+En la primera pasada el post-procesador imprime el título final y los tamaños
+en bytes de las secciones que incrusta (`ICON0`, `PIC0`, `PIC1`); si lo vuelves
+a ejecutar, indica que ya estaba adaptado. Puedes comprobar que `DATA.PSP` y
+`DATA.PSAR` no cambian extrayendo ambas secciones del `EBOOT.PBP` original y del
+adaptado y comparando sus hashes; el hash del `EBOOT.PBP` completo sí cambia,
+porque se modifican `PARAM.SFO` y las imágenes.
+
+## Créditos
+
+- [gba2psp](https://github.com/sahlberg/gba2psp) y
+  [pop-fe](https://github.com/sahlberg/pop-fe), de sahlberg.
+- TempGBA4PSP-Single-game, de GrabowskiDev.
+- [psp5](https://github.com/08Weber/psp5), de Mille Weber.
+- ARK-4 / ARK-5.

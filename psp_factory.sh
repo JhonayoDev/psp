@@ -12,6 +12,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXCHANGE_DIR="$(pwd)/psp_exchange"
 
 # ─────────────────────────────────────────────
@@ -83,7 +84,12 @@ echo -e "${YELLOW}¿Reconstruir imagen Docker? (recomendado solo si cambiaste el
 read -r BUILD_RESP
 if [[ "${BUILD_RESP,,}" == "s" ]]; then
   echo -e "${CYAN}🔨 Construyendo imagen Docker...${NC}"
-  docker build -t psp-factory .
+  docker build -t psp-factory "$SCRIPT_DIR"
+  echo -e "${GREEN}✅ Imagen construida correctamente.${NC}"
+  echo ""
+elif ! docker image inspect psp-factory >/dev/null 2>&1; then
+  echo -e "${CYAN}🔨 La imagen psp-factory no existe; construyéndola...${NC}"
+  docker build -t psp-factory "$SCRIPT_DIR"
   echo -e "${GREEN}✅ Imagen construida correctamente.${NC}"
   echo ""
 fi
@@ -127,21 +133,99 @@ gba)
   fi
 
   echo ""
+  echo -e "${YELLOW}¿Título para psp5? (vacío = automático: mapa, cabecera del ROM o carpeta):${NC} "
+  read -r PSP5_TITLE_INPUT
+
+  echo ""
   echo -e "${CYAN}⚙️  Procesando juego...${NC}"
   echo ""
 
-  if docker run --rm -v "$EXCHANGE_DIR:/app/exchange" psp-factory \
+  DIRS_BEFORE=$(mktemp)
+  find "$EXCHANGE_DIR" -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort > "$DIRS_BEFORE"
+  MARKER=$(mktemp "$EXCHANGE_DIR/.psp5_marker.XXXXXX")
+
+  if docker run --rm \
+    -v "$EXCHANGE_DIR:/app/exchange" \
+    -v "$SCRIPT_DIR:/app/factory:ro" \
+    psp-factory \
     bash -c "cd gba2psp && python3 gba2psp.py \
                 --psp-game-dir /app/exchange \
                 $ICON0_ARG $PIC0_ARG $PIC1_ARG \
                 \"/app/exchange/$ARCHIVO\""; then
     echo ""
     echo -e "${GREEN}✅ Juego procesado correctamente.${NC}"
-    echo -e "   Copia la carpeta generada en ${BOLD}psp_exchange/${NC} a ${BOLD}/PSP/GAME/${NC} en tu memoria."
   else
+    rm -f "$DIRS_BEFORE" "$MARKER"
     echo ""
     echo -e "${RED}❌ El procesamiento falló. Revisa los mensajes de error arriba.${NC}"
     exit 1
+  fi
+
+  # Detectar la carpeta generada: por diferencia de directorios; si se regeneró
+  # una existente, por los EBOOT/PBOOT modificados después del marcador.
+  DIRS_AFTER=$(mktemp)
+  find "$EXCHANGE_DIR" -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort > "$DIRS_AFTER"
+  mapfile -t NEW_DIRS < <(comm -13 "$DIRS_BEFORE" "$DIRS_AFTER")
+  rm -f "$DIRS_BEFORE" "$DIRS_AFTER"
+
+  if [ ${#NEW_DIRS[@]} -eq 0 ]; then
+    mapfile -t NEW_DIRS < <(find "$EXCHANGE_DIR" -maxdepth 2 \
+      \( -name EBOOT.PBP -o -name PBOOT.PBP \) -newer "$MARKER" -printf '%h\0' \
+      | xargs -0 -r -n1 basename | sort -u)
+  fi
+  rm -f "$MARKER"
+
+  if [ ${#NEW_DIRS[@]} -eq 0 ]; then
+    echo -e "${YELLOW}⚠️  No pude detectar la carpeta generada; revisa psp_exchange/ manualmente.${NC}"
+  else
+    for REL in "${NEW_DIRS[@]}"; do
+      echo ""
+      echo -e "${CYAN}🔧 Adaptando ${BOLD}$REL${NC}${CYAN} para psp5...${NC}"
+      if docker run --rm \
+        -v "$EXCHANGE_DIR:/app/exchange" \
+        -v "$SCRIPT_DIR:/app/factory:ro" \
+        -e PSP5_TITLE="$PSP5_TITLE_INPUT" \
+        psp-factory python3 /app/factory/tools/psp5_compat.py "/app/exchange/$REL"; then
+        echo -e "${GREEN}✅ Título y carátula listos.${NC}"
+      else
+        echo -e "${YELLOW}⚠️  No se pudo adaptar; el juego sigue funcionando, pero sin título/carátula.${NC}"
+      fi
+      echo -e "   Para la pestaña Juegos: pulsa ${BOLD}□${NC} en psp5 o añade ${BOLD}$REL${NC} a ${BOLD}PSP5/moved.txt${NC}."
+    done
+  fi
+
+  # Si la PSP está montada, ofrecer copiarla y marcarla como Juego.
+  # PSP_ROOT se puede forzar por entorno si el montaje está en otra ruta.
+  PSP_ROOT="${PSP_ROOT:-}"
+  if [ -z "$PSP_ROOT" ]; then
+    for cand in "/media/$USER/disk" "/media/$USER"/* "/run/media/$USER"/*; do
+      if [ -d "$cand/PSP/GAME" ]; then PSP_ROOT="$cand"; break; fi
+    done
+  fi
+  if [ -n "$PSP_ROOT" ] && [ ${#NEW_DIRS[@]} -gt 0 ]; then
+    echo ""
+    echo -e "${BOLD}PSP detectada en:${NC} $PSP_ROOT"
+    echo -e "${YELLOW}¿Copiar a PSP/GAME y marcarlo como Juego en psp5? [s/N]:${NC} "
+    read -r INSTALL_RESP
+    if [[ "${INSTALL_RESP,,}" == "s" ]]; then
+      for REL in "${NEW_DIRS[@]}"; do
+        KEY="$(basename "$REL")"
+        DST="$PSP_ROOT/PSP/GAME/$KEY"
+        mkdir -p "$PSP_ROOT/PSP/GAME" "$PSP_ROOT/PSP5"
+        cp -rT "$EXCHANGE_DIR/$REL" "$DST"
+        MOVED="$PSP_ROOT/PSP5/moved.txt"
+        if ! grep -Fxq "$KEY" "$MOVED" 2>/dev/null; then
+          printf '%s\n' "$KEY" >> "$MOVED"
+        fi
+        echo -e "${GREEN}✅ Copiado a $DST y marcado en PSP5/moved.txt${NC}"
+      done
+      sync
+      echo -e "   Reinicia psp5 (o el PSP) para que lo detecte."
+    else
+      echo -e "   Copia la carpeta generada en ${BOLD}psp_exchange/${NC} a ${BOLD}/PSP/GAME/${NC}."
+    fi
+  else
+    echo -e "   Copia la carpeta generada en ${BOLD}psp_exchange/${NC} a ${BOLD}/PSP/GAME/${NC} en tu memoria."
   fi
   ;;
 
