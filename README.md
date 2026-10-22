@@ -53,8 +53,8 @@ El script muestra los archivos de `games/`, pide elegir uno y luego pregunta:
 1. Si quieres reconstruir la imagen Docker (normalmente `n`).
 2. Si quieres añadir imágenes personalizadas (GBA).
 3. Un título opcional para psp5 (vacío = automático).
-4. Al terminar, si detecta la PSP montada, si quieres copiar el juego a
-   `PSP/GAME` y marcarlo como Juego en psp5.
+4. Al terminar, si detecta la PSP montada, si quieres copiarlo a la PSP
+   (GBA/PS1 a `PSP/GAME`; vídeo a `MP_ROOT/100MNV01`).
 
 ## Formatos y flujo
 
@@ -80,15 +80,17 @@ carátula (`PSP5/covers/<carpeta>.ico/.bg`) y para `moved.txt`.
 
 ### PS1 (`.bin`, `.cue`)
 
-`pop-fe` genera la carpeta del juego en `games/procesados/`. Cópiala a
-`PSP/GAME/`. Estos juegos tienen `CATEGORY=ME`, así que psp5 los muestra como
-**PS1** y los lanza por POPS.
+`pop-fe` genera la carpeta del juego en `games/procesados/`. Si hay PSP
+montada, el script ofrece copiarla a `PSP/GAME/`; si no, cópiala a mano. Estos
+juegos tienen `CATEGORY=ME`, así que psp5 los muestra como **PS1** y los lanza
+por POPS.
 
 ### Vídeo (`.mp4`, `.mkv`)
 
 `ffmpeg` genera en `games/procesados/` un MP4 480×272 y una miniatura `.thm`.
-Copia el MP4 a `MP_ROOT/100MNV01/` y renómbralo como `M4V00001.MP4` (o
-`M4V00002`, etc.).
+Si hay PSP montada, el script ofrece copiarlo a `MP_ROOT/100MNV01/` con el
+siguiente nombre libre (`M4V00001.MP4`, `M4V00002`, etc.) y su `.THM`. Si no,
+copia el MP4 a mano y renómbralo.
 
 ## Compatibilidad con psp5
 
@@ -139,22 +141,20 @@ recompilarlo en cada actualización; no se hace en este proyecto.
 
 ## Instalación automática en la PSP
 
-Al terminar de adaptar un GBA, si el script detecta la PSP montada (o si
-defines `PSP_ROOT`), ofrece:
+Al terminar una conversión, si el script detecta la PSP montada (o si defines
+`PSP_ROOT`), ofrece instalarla:
 
-```text
-¿Copiar a PSP/GAME y marcarlo como Juego en psp5? [s/N]
-```
+- **GBA:** copia `games/procesados/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>`,
+  añade la clave a `<PSP>/PSP5/moved.txt` y ejecuta `sync`. Así aparece
+  directamente en **Juegos**.
+- **PS1:** copia `games/procesados/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>`.
+  No toca `moved.txt`: los POPS ya se muestran en **Juegos**.
+- **Vídeo:** copia el MP4 a `<PSP>/MP_ROOT/100MNV01/M4Vxxxxx.MP4` (el
+  siguiente número libre) y la miniatura como `M4Vxxxxx.THM`.
 
-Si aceptas:
-
-1. Copia `games/procesados/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>` con
-   `cp -rT` (fusiona el contenido; no elimina archivos que ya estén en el
-   destino y no formen parte del paquete).
-2. Añade `<carpeta>` a `<PSP>/PSP5/moved.txt` si no estaba.
-3. Ejecuta `sync`.
-
-Después hay que reiniciar psp5 para que relea `moved.txt` y vuelva a escanear.
+La copia usa `cp -rT` para los directorios: fusiona el contenido y no elimina
+archivos que ya estén en el destino y no formen parte del paquete. Después hay
+que reiniciar psp5 (o el PSP) para que lo detecte.
 
 Para forzar la ruta de montaje:
 
@@ -164,6 +164,21 @@ PSP_ROOT=/run/media/jhonayo/PSP ./psp_factory.sh
 
 En psp5, el modo USB se activa con **△ → Power and USB → USB mode** y se sale
 con **○**.
+
+## Registro de conversiones
+
+Cada ejecución añade líneas a `games/procesados/.log` (TSV con fecha y
+mensaje). Sirve para saber qué se generó, con qué título y si se instaló:
+
+```text
+2026-10-22 12:34:56	inicio archivo=pokemon.gba tipo=gba
+2026-10-22 12:35:10	gba archivo=pokemon.gba salida=games/procesados/POKEMON EMERBPES titulo=auto adaptado=si instalado=si
+2026-10-22 12:36:02	ps1 archivo=juego.cue salida=games/procesados/SLUS00106 instalado=si
+2026-10-22 12:37:20	video archivo=video.mp4 salida=games/procesados/video_psp.mp4 miniatura=games/procesados/video_psp.thm instalado=si
+```
+
+El archivo está dentro de `games/`, así que no se versiona. No se rota
+automáticamente; si crece demasiado, bórralo o vacíalo.
 
 ## Títulos personalizados
 
@@ -231,8 +246,8 @@ Las salidas están en `games/procesados/`. El script las deja a nombre de tu
 usuario, así que puedes borrarlas sin sudo:
 
 ```bash
-rm -rf games/procesados/*           # todo lo procesado
-rm -rf "games/procesados/<carpeta>" # un juego concreto
+rm -rf games/procesados/* games/procesados/.log   # todo lo procesado
+rm -rf "games/procesados/<carpeta>"               # un juego concreto
 ```
 
 No borres `games/` completo si quieres conservar los ROMs de entrada.
@@ -263,6 +278,7 @@ No borres `games/` completo si quieres conservar los ROMs de entrada.
   pero el script intenta devolverlos a tu usuario al terminar (y también al
   salir con error). Si no puede, ejecuta
   `sudo chown -R "$USER:$USER" games`.
+- **No sé qué se generó**: revisa `games/procesados/.log`.
 - **No detecta la PSP**: compruébala montada y que exista `<PSP>/PSP/GAME`, o
   define `PSP_ROOT`. En psp5, activa USB con △ → Power and USB.
 
@@ -295,14 +311,10 @@ Pendientes de valorar:
   elegir uno por ejecución.
 - **Comando de limpieza**: `./psp_factory.sh --clean` con confirmación, para no
   depender de `rm -rf`.
-- **Instalación automática para PS1 y vídeo**: hoy solo GBA ofrece copiar a la
-  PSP; PS1 y vídeo siguen siendo manuales.
 - **Comprobación de espacio libre** antes de convertir (sobre todo vídeo y PS1).
 - **Detección de varios montajes de PSP**: si hay más de un candidato con
   `PSP/GAME`, preguntar cuál usar en vez de coger el primero.
 - **Soporte de archivos comprimidos** (`.zip`, `.7z`) con un ROM dentro.
-- **Registro de conversiones** en `games/procesados/.log` para saber qué se
-  generó y con qué título.
 
 ## Créditos
 

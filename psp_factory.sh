@@ -14,6 +14,15 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GAMES_DIR="$(pwd)/games"
 OUTPUT_DIR="$GAMES_DIR/procesados"
+LOG_FILE="$OUTPUT_DIR/.log"
+
+# ─────────────────────────────────────────────
+# REGISTRO DE CONVERSIONES
+# ─────────────────────────────────────────────
+log_line() {
+  [ -d "$OUTPUT_DIR" ] || return 0
+  printf '%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
 
 # ─────────────────────────────────────────────
 # PERMISOS: el contenedor escribe como root
@@ -28,7 +37,96 @@ fix_permissions() {
     }
 }
 
-trap 'fix_permissions; echo ""; echo "❌ Error inesperado en línea $LINENO. Proceso interrumpido."' ERR
+# ─────────────────────────────────────────────
+# PSP MONTADA
+# ─────────────────────────────────────────────
+find_psp_root() {
+  local user="${USER:-$(id -un)}" root="${PSP_ROOT:-}" cand
+  if [ -n "$root" ]; then
+    [ -d "$root/PSP/GAME" ] && printf '%s\n' "$root"
+    return 0
+  fi
+  for cand in "/media/$user/disk" "/media/$user"/* "/run/media/$user"/*; do
+    if [ -d "$cand/PSP/GAME" ]; then
+      printf '%s\n' "$cand"
+      return
+    fi
+  done
+}
+
+# ─────────────────────────────────────────────
+# DETECTAR SALIDAS NUEVAS/REGENERADAS
+# ─────────────────────────────────────────────
+detect_new_dirs() {
+  local before_file="$1" marker="$2" after_file
+  after_file=$(mktemp)
+  find "$OUTPUT_DIR" -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort > "$after_file"
+  mapfile -t NEW_DIRS < <(comm -13 "$before_file" "$after_file")
+  rm -f "$after_file"
+  if [ ${#NEW_DIRS[@]} -eq 0 ]; then
+    mapfile -t NEW_DIRS < <(find "$OUTPUT_DIR" -maxdepth 2 \
+      \( -name EBOOT.PBP -o -name PBOOT.PBP \) -newer "$marker" -printf '%h\0' \
+      | xargs -0 -r -n1 basename | sort -u)
+  fi
+}
+
+# ─────────────────────────────────────────────
+# INSTALAR PS1 EN LA PSP
+# ─────────────────────────────────────────────
+install_ps1() {
+  local rel root
+  [ ${#NEW_DIRS[@]} -gt 0 ] || return 1
+  root="$(find_psp_root)"
+  [ -n "$root" ] || return 1
+  echo ""
+  echo -e "${BOLD}PSP detectada en:${NC} $root"
+  echo -e "${YELLOW}¿Copiar a PSP/GAME? [s/N]:${NC} "
+  read -r INSTALL_PS1
+  [[ "${INSTALL_PS1,,}" == "s" ]] || return 1
+  for rel in "${NEW_DIRS[@]}"; do
+    mkdir -p "$root/PSP/GAME" || return 1
+    cp -rT "$OUTPUT_DIR/$rel" "$root/PSP/GAME/$rel" || return 1
+    echo -e "${GREEN}✅ Copiado a $root/PSP/GAME/$rel${NC}"
+  done
+  sync
+  echo -e "   Reinicia psp5 (o el PSP) para que lo detecte."
+  return 0
+}
+
+# ─────────────────────────────────────────────
+# INSTALAR VÍDEO EN LA PSP
+# ─────────────────────────────────────────────
+install_video() {
+  local salida="$1" miniatura="$2" root dir n dest
+  root="$(find_psp_root)"
+  [ -n "$root" ] || return 1
+  dir="$root/MP_ROOT/100MNV01"
+  mkdir -p "$dir" || return 1
+  echo ""
+  echo -e "${BOLD}PSP detectada en:${NC} $root"
+  echo -e "${YELLOW}¿Copiar a MP_ROOT/100MNV01? [s/N]:${NC} "
+  read -r INSTALL_VIDEO
+  [[ "${INSTALL_VIDEO,,}" == "s" ]] || return 1
+  n=1
+  while [ -e "$dir/M4V$(printf '%05d' "$n").MP4" ]; do
+    n=$((n + 1))
+    if [ "$n" -gt 99999 ]; then
+      echo -e "${RED}❌ No hay nombres M4V disponibles.${NC}"
+      return 1
+    fi
+  done
+  dest="$dir/M4V$(printf '%05d' "$n").MP4"
+  cp "$OUTPUT_DIR/$salida" "$dest" || return 1
+  if [ -f "$OUTPUT_DIR/$miniatura" ]; then
+    cp "$OUTPUT_DIR/$miniatura" "${dest%.MP4}.THM" || return 1
+  fi
+  echo -e "${GREEN}✅ Copiado a $dest${NC}"
+  sync
+  echo -e "   Reinicia psp5 (o el PSP) para que lo detecte."
+  return 0
+}
+
+trap 'log_line "error inesperado archivo=${ARCHIVO:-?}"; fix_permissions; echo ""; echo "❌ Error inesperado en línea $LINENO. Proceso interrumpido."' ERR
 
 # ─────────────────────────────────────────────
 # CARPETAS DE TRABAJO (se crean si no existen)
@@ -89,6 +187,7 @@ EXT="${ARCHIVO##*.}"
 echo ""
 echo -e "${BOLD}Archivo seleccionado:${NC} $ARCHIVO"
 echo ""
+log_line "inicio archivo=$ARCHIVO tipo=$EXT"
 
 # ─────────────────────────────────────────────
 # OPCIÓN DE BUILD
@@ -121,6 +220,8 @@ gba)
   ICON0_ARG=""
   PIC0_ARG=""
   PIC1_ARG=""
+  ADAPTADO="no"
+  INSTALADO="no"
 
   echo -e "${YELLOW}¿Deseas agregar imágenes personalizadas? [s/N]:${NC} "
   read -r CON_IMG
@@ -171,23 +272,15 @@ gba)
     rm -f "$DIRS_BEFORE" "$MARKER"
     echo ""
     echo -e "${RED}❌ El procesamiento falló. Revisa los mensajes de error arriba.${NC}"
+    log_line "error archivo=$ARCHIVO tipo=$EXT"
     fix_permissions
     exit 1
   fi
 
   # Detectar la carpeta generada: por diferencia de directorios; si se regeneró
   # una existente, por los EBOOT/PBOOT modificados después del marcador.
-  DIRS_AFTER=$(mktemp)
-  find "$OUTPUT_DIR" -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort > "$DIRS_AFTER"
-  mapfile -t NEW_DIRS < <(comm -13 "$DIRS_BEFORE" "$DIRS_AFTER")
-  rm -f "$DIRS_BEFORE" "$DIRS_AFTER"
-
-  if [ ${#NEW_DIRS[@]} -eq 0 ]; then
-    mapfile -t NEW_DIRS < <(find "$OUTPUT_DIR" -maxdepth 2 \
-      \( -name EBOOT.PBP -o -name PBOOT.PBP \) -newer "$MARKER" -printf '%h\0' \
-      | xargs -0 -r -n1 basename | sort -u)
-  fi
-  rm -f "$MARKER"
+  detect_new_dirs "$DIRS_BEFORE" "$MARKER"
+  rm -f "$DIRS_BEFORE" "$MARKER"
 
   if [ ${#NEW_DIRS[@]} -eq 0 ]; then
     echo -e "${YELLOW}⚠️  No pude detectar la carpeta generada; revisa games/procesados/ manualmente.${NC}"
@@ -201,6 +294,7 @@ gba)
         -e PSP5_TITLE="$PSP5_TITLE_INPUT" \
         psp-factory python3 /app/factory/tools/psp5_compat.py "/app/games/procesados/$REL"; then
         echo -e "${GREEN}✅ Título y carátula listos.${NC}"
+        ADAPTADO="si"
       else
         echo -e "${YELLOW}⚠️  No se pudo adaptar; el juego sigue funcionando, pero sin título/carátula.${NC}"
       fi
@@ -210,12 +304,7 @@ gba)
 
   # Si la PSP está montada, ofrecer copiarla y marcarla como Juego.
   # PSP_ROOT se puede forzar por entorno si el montaje está en otra ruta.
-  PSP_ROOT="${PSP_ROOT:-}"
-  if [ -z "$PSP_ROOT" ]; then
-    for cand in "/media/$USER/disk" "/media/$USER"/* "/run/media/$USER"/*; do
-      if [ -d "$cand/PSP/GAME" ]; then PSP_ROOT="$cand"; break; fi
-    done
-  fi
+  PSP_ROOT="$(find_psp_root)"
   if [ -n "$PSP_ROOT" ] && [ ${#NEW_DIRS[@]} -gt 0 ]; then
     echo ""
     echo -e "${BOLD}PSP detectada en:${NC} $PSP_ROOT"
@@ -234,12 +323,21 @@ gba)
         echo -e "${GREEN}✅ Copiado a $DST y marcado en PSP5/moved.txt${NC}"
       done
       sync
+      INSTALADO="si"
       echo -e "   Reinicia psp5 (o el PSP) para que lo detecte."
     else
       echo -e "   Copia la carpeta generada en ${BOLD}games/procesados/${NC} a ${BOLD}/PSP/GAME/${NC}."
     fi
   else
     echo -e "   Copia la carpeta generada en ${BOLD}games/procesados/${NC} a ${BOLD}/PSP/GAME/${NC} en tu memoria."
+  fi
+
+  if [ ${#NEW_DIRS[@]} -eq 0 ]; then
+    log_line "gba archivo=$ARCHIVO salida=desconocida adaptado=no instalado=no"
+  else
+    for REL in "${NEW_DIRS[@]}"; do
+      log_line "gba archivo=$ARCHIVO salida=games/procesados/$REL titulo=${PSP5_TITLE_INPUT:-auto} adaptado=$ADAPTADO instalado=$INSTALADO"
+    done
   fi
   ;;
 
@@ -270,12 +368,20 @@ mp4 | mkv)
     echo -e "${GREEN}✅ Video convertido correctamente.${NC}"
     echo -e "   Archivo: ${BOLD}games/procesados/$SALIDA${NC}"
     echo -e "   Miniatura: ${BOLD}games/procesados/$MINIATURA${NC}"
-    echo ""
-    echo -e "   Coloca el video en ${BOLD}/MP_ROOT/100MNV01/${NC} en tu memoria PSP."
-    echo -e "   Renómbralo como ${BOLD}M4V00001.MP4${NC} (o M4V00002, etc.)"
+
+    if install_video "$SALIDA" "$MINIATURA"; then
+      INSTALADO="si"
+    else
+      INSTALADO="no"
+      echo ""
+      echo -e "   Coloca el video en ${BOLD}/MP_ROOT/100MNV01/${NC} en tu memoria PSP."
+      echo -e "   Renómbralo como ${BOLD}M4V00001.MP4${NC} (o M4V00002, etc.)"
+    fi
+    log_line "video archivo=$ARCHIVO salida=games/procesados/$SALIDA miniatura=games/procesados/$MINIATURA instalado=$INSTALADO"
   else
     echo ""
     echo -e "${RED}❌ La conversión falló. Revisa los mensajes de error arriba.${NC}"
+    log_line "error archivo=$ARCHIVO tipo=$EXT"
     fix_permissions
     exit 1
   fi
@@ -287,14 +393,38 @@ bin | cue)
   echo ""
   echo -e "${CYAN}⚙️  Procesando juego...${NC}"
   echo ""
+
+  DIRS_BEFORE=$(mktemp)
+  find "$OUTPUT_DIR" -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort > "$DIRS_BEFORE"
+  MARKER=$(mktemp "$OUTPUT_DIR/.psp5_marker.XXXXXX")
+
   if docker run --rm -v "$GAMES_DIR:/app/games" psp-factory \
     bash -c "cd pop-fe && python3 pop-fe.py --psp-dir /app/games/procesados \"/app/games/$ARCHIVO\""; then
     echo ""
     echo -e "${GREEN}✅ Juego procesado correctamente.${NC}"
-    echo -e "   Copia la carpeta generada en ${BOLD}games/procesados/${NC} a ${BOLD}/PSP/GAME/${NC} en tu memoria."
+
+    detect_new_dirs "$DIRS_BEFORE" "$MARKER"
+    rm -f "$DIRS_BEFORE" "$MARKER"
+
+    if [ ${#NEW_DIRS[@]} -eq 0 ]; then
+      echo -e "${YELLOW}⚠️  No pude detectar la carpeta generada; revisa games/procesados/ manualmente.${NC}"
+      log_line "ps1 archivo=$ARCHIVO salida=desconocida instalado=no"
+    else
+      INSTALADO="no"
+      if install_ps1; then
+        INSTALADO="si"
+      else
+        echo -e "   Copia la carpeta generada en ${BOLD}games/procesados/${NC} a ${BOLD}/PSP/GAME/${NC} en tu memoria."
+      fi
+      for REL in "${NEW_DIRS[@]}"; do
+        log_line "ps1 archivo=$ARCHIVO salida=games/procesados/$REL instalado=$INSTALADO"
+      done
+    fi
   else
+    rm -f "$DIRS_BEFORE" "$MARKER"
     echo ""
     echo -e "${RED}❌ El procesamiento falló. Revisa los mensajes de error arriba.${NC}"
+    log_line "error archivo=$ARCHIVO tipo=$EXT"
     fix_permissions
     exit 1
   fi
