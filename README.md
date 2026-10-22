@@ -24,26 +24,31 @@ imagen ya trae Python, Pillow, gba2psp, pop-fe, ffmpeg y TempGBA.
 psp/
 ├── Dockerfile
 ├── psp_factory.sh
-├── psp_exchange/          # entrada/salida (no se versiona)
+├── games/                 # ROMs de entrada (no se versiona)
+│   └── procesados/        # salidas generadas (no se versiona)
 └── tools/
     ├── psp5_compat.py     # adapta los paquetes de GBA a psp5
     └── psp5_titles.json   # títulos amigables por carpeta o código de juego
 ```
 
-`psp_exchange/` es el único directorio que necesitas crear a mano. El script
-usa `psp_exchange/` del directorio desde el que lo ejecutas, así que créalo
-ahí (lo normal es ejecutar el script desde la raíz del proyecto).
+El script crea `games/` y `games/procesados/` si no existen. Deja los archivos
+a convertir en `games/`; las salidas van a `games/procesados/`. Todo `games/`
+está ignorado por git, así que los ROMs y los juegos procesados no se suben al
+repositorio. Ejecuta el script desde la raíz del proyecto (usa `games/` del
+directorio actual).
+
+La carpeta antigua `psp_exchange/` ya no se usa; si la encuentras, puedes
+borrarla.
 
 ## Uso rápido
 
 ```bash
-mkdir -p psp_exchange
-cp /ruta/mi-juego.gba psp_exchange/
+mkdir -p games
+cp /ruta/mi-juego.gba games/
 ./psp_factory.sh
 ```
 
-El script muestra los archivos de `psp_exchange/`, pide elegir uno y luego
-pregunta:
+El script muestra los archivos de `games/`, pide elegir uno y luego pregunta:
 
 1. Si quieres reconstruir la imagen Docker (normalmente `n`).
 2. Si quieres añadir imágenes personalizadas (GBA).
@@ -55,7 +60,7 @@ pregunta:
 
 ### GBA (`.gba`)
 
-1. `gba2psp` crea en `psp_exchange/` una carpeta con el nombre del ROM y su
+1. `gba2psp` crea en `games/procesados/` una carpeta con el nombre del ROM y su
    código (por ejemplo `POKEMON EMERBPES`). Dentro van `EBOOT.PBP` (TempGBA),
    `PBOOT.PBP` (metadatos), `roms/game.gba`, etc.
 2. `tools/psp5_compat.py` adapta el paquete para psp5:
@@ -67,7 +72,7 @@ pregunta:
    - mantiene `CATEGORY=MG`, que es lo que psp5 necesita para lanzarlo como
      homebrew;
    - es idempotente: ejecutarlo otra vez deja los mismos bytes.
-3. Si aceptas el prompt final, el script copia la carpeta a
+3. Si aceptas el prompt final, el script copia `games/procesados/<carpeta>` a
    `PSP/GAME/<carpeta>/` y añade `<carpeta>` a `PSP5/moved.txt`.
 
 No renombres la carpeta generada: psp5 usa su nombre como clave para la
@@ -75,14 +80,15 @@ carátula (`PSP5/covers/<carpeta>.ico/.bg`) y para `moved.txt`.
 
 ### PS1 (`.bin`, `.cue`)
 
-`pop-fe` genera la carpeta del juego en `psp_exchange/`. Cópiala a
+`pop-fe` genera la carpeta del juego en `games/procesados/`. Cópiala a
 `PSP/GAME/`. Estos juegos tienen `CATEGORY=ME`, así que psp5 los muestra como
 **PS1** y los lanza por POPS.
 
 ### Vídeo (`.mp4`, `.mkv`)
 
-`ffmpeg` genera un MP4 480×272 y una miniatura `.thm`. Copia el MP4 a
-`MP_ROOT/100MNV01/` y renómbralo como `M4V00001.MP4` (o `M4V00002`, etc.).
+`ffmpeg` genera en `games/procesados/` un MP4 480×272 y una miniatura `.thm`.
+Copia el MP4 a `MP_ROOT/100MNV01/` y renómbralo como `M4V00001.MP4` (o
+`M4V00002`, etc.).
 
 ## Compatibilidad con psp5
 
@@ -142,9 +148,9 @@ defines `PSP_ROOT`), ofrece:
 
 Si aceptas:
 
-1. Copia `psp_exchange/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>` con `cp -rT`
-   (fusiona el contenido; no elimina archivos que ya estén en el destino y no
-   formen parte del paquete).
+1. Copia `games/procesados/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>` con
+   `cp -rT` (fusiona el contenido; no elimina archivos que ya estén en el
+   destino y no formen parte del paquete).
 2. Añade `<carpeta>` a `<PSP>/PSP5/moved.txt` si no estaba.
 3. Ejecuta `sync`.
 
@@ -183,17 +189,17 @@ Prioridad del título:
 También puedes ejecutar el post-procesador a mano:
 
 ```bash
-python3 tools/psp5_compat.py psp_exchange/<carpeta> --title "Mi título"
+python3 tools/psp5_compat.py games/procesados/<carpeta> --title "Mi título"
 ```
 
 Si no tienes Pillow en el host, ejecútalo dentro de la imagen:
 
 ```bash
 docker run --rm \
-  -v "$PWD/psp_exchange:/app/exchange" \
+  -v "$PWD/games:/app/games" \
   -v "$PWD:/app/factory:ro" \
   psp-factory python3 /app/factory/tools/psp5_compat.py \
-  "/app/exchange/<carpeta>"
+  "/app/games/procesados/<carpeta>"
 ```
 
 ## Actualizar psp5
@@ -219,11 +225,26 @@ pulsar □ y regenera las covers.
 
 Tras actualizar, si las imágenes se ven mal: **△ → psp5 → Clear image cache**.
 
+## Limpieza
+
+Las salidas están en `games/procesados/`. El script las deja a nombre de tu
+usuario, así que puedes borrarlas sin sudo:
+
+```bash
+rm -rf games/procesados/*           # todo lo procesado
+rm -rf "games/procesados/<carpeta>" # un juego concreto
+```
+
+No borres `games/` completo si quieres conservar los ROMs de entrada.
+
 ## Solución de problemas
 
 - **`Unable to find image 'psp-factory'`**: la imagen no existe. El script la
   construye sola; si falla, revisa Docker y la red, o ejecuta
   `docker build -t psp-factory .`.
+- **No hay archivos en `games/`**: el script crea `games/` y
+  `games/procesados/` y termina. Copia los archivos a `games/` (no a
+  `games/procesados/`) y vuelve a ejecutarlo.
 - **El juego no aparece en psp5**: comprueba que esté en `PSP/GAME/<carpeta>/`
   con `EBOOT.PBP`, o en `ISO/` si es un ISO/CSO/ZSO. Los ISO solo pueden estar
   una subcarpeta dentro de `ISO/`.
@@ -238,8 +259,10 @@ Tras actualizar, si las imágenes se ven mal: **△ → psp5 → Clear image cac
 - **El juego no arranca**: el post-procesador conserva `DATA.PSP` y `DATA.PSAR`,
   pero si algo falla, vuelve a generar el paquete desde el ROM o restaura el
   `EBOOT.PBP` original desde tu respaldo.
-- **Archivos de `psp_exchange` propiedad de root**: el contenedor escribe como
-  root. Corrige con `sudo chown -R "$USER:$USER" psp_exchange`.
+- **Archivos de `games/` propiedad de root**: el contenedor escribe como root,
+  pero el script intenta devolverlos a tu usuario al terminar (y también al
+  salir con error). Si no puede, ejecuta
+  `sudo chown -R "$USER:$USER" games`.
 - **No detecta la PSP**: compruébala montada y que exista `<PSP>/PSP/GAME`, o
   define `PSP_ROOT`. En psp5, activa USB con △ → Power and USB.
 
@@ -253,8 +276,8 @@ python3 -m py_compile tools/psp5_compat.py
 Prueba el post-procesador sobre una carpeta generada:
 
 ```bash
-python3 tools/psp5_compat.py psp_exchange/<carpeta>
-python3 tools/psp5_compat.py psp_exchange/<carpeta>   # idempotente
+python3 tools/psp5_compat.py games/procesados/<carpeta>
+python3 tools/psp5_compat.py games/procesados/<carpeta>   # idempotente
 ```
 
 En la primera pasada el post-procesador imprime el título final y los tamaños
@@ -263,6 +286,23 @@ a ejecutar, indica que ya estaba adaptado. Puedes comprobar que `DATA.PSP` y
 `DATA.PSAR` no cambian extrayendo ambas secciones del `EBOOT.PBP` original y del
 adaptado y comparando sus hashes; el hash del `EBOOT.PBP` completo sí cambia,
 porque se modifican `PARAM.SFO` y las imágenes.
+
+## Ideas de mejora
+
+Pendientes de valorar:
+
+- **Modo lote**: procesar de una vez todos los archivos de `games/` en lugar de
+  elegir uno por ejecución.
+- **Comando de limpieza**: `./psp_factory.sh --clean` con confirmación, para no
+  depender de `rm -rf`.
+- **Instalación automática para PS1 y vídeo**: hoy solo GBA ofrece copiar a la
+  PSP; PS1 y vídeo siguen siendo manuales.
+- **Comprobación de espacio libre** antes de convertir (sobre todo vídeo y PS1).
+- **Detección de varios montajes de PSP**: si hay más de un candidato con
+  `PSP/GAME`, preguntar cuál usar en vez de coger el primero.
+- **Soporte de archivos comprimidos** (`.zip`, `.7z`) con un ROM dentro.
+- **Registro de conversiones** en `games/procesados/.log` para saber qué se
+  generó y con qué título.
 
 ## Créditos
 
