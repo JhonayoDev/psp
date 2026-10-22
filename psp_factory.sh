@@ -43,11 +43,13 @@ fix_permissions() {
 find_psp_root() {
   local user="${USER:-$(id -un)}" root="${PSP_ROOT:-}" cand
   if [ -n "$root" ]; then
-    [ -d "$root/PSP/GAME" ] && printf '%s\n' "$root"
+    if [ -d "$root/PSP/GAME" ] || [ -f "$root/MSTK_PRO.IND" ] || [ -f "$root/MEMSTICK.IND" ]; then
+      printf '%s\n' "$root"
+    fi
     return 0
   fi
   for cand in "/media/$user/disk" "/media/$user"/* "/run/media/$user"/*; do
-    if [ -d "$cand/PSP/GAME" ]; then
+    if [ -d "$cand/PSP/GAME" ] || [ -f "$cand/MSTK_PRO.IND" ] || [ -f "$cand/MEMSTICK.IND" ]; then
       printf '%s\n' "$cand"
       return
     fi
@@ -71,59 +73,148 @@ detect_new_dirs() {
 }
 
 # ─────────────────────────────────────────────
-# INSTALAR PS1 EN LA PSP
+# ESPERAR A QUE LA PSP ESTÉ MONTADA
 # ─────────────────────────────────────────────
-install_ps1() {
-  local rel root
-  [ ${#NEW_DIRS[@]} -gt 0 ] || return 1
+wait_for_psp() {
+  local root wait deadline
   root="$(find_psp_root)"
-  [ -n "$root" ] || return 1
-  echo ""
-  echo -e "${BOLD}PSP detectada en:${NC} $root"
-  echo -e "${YELLOW}¿Copiar a PSP/GAME? [s/N]:${NC} "
-  read -r INSTALL_PS1
-  [[ "${INSTALL_PS1,,}" == "s" ]] || return 1
-  for rel in "${NEW_DIRS[@]}"; do
-    mkdir -p "$root/PSP/GAME" || return 1
-    cp -rT "$OUTPUT_DIR/$rel" "$root/PSP/GAME/$rel" || return 1
-    echo -e "${GREEN}✅ Copiado a $root/PSP/GAME/$rel${NC}"
+  if [ -n "$root" ]; then
+    printf '%s\n' "$root"
+    return 0
+  fi
+
+  # Sin terminal no bloqueamos (útil para pipes y pruebas).
+  [ -t 0 ] || return 1
+
+  wait="${PSP_MOUNT_WAIT:-30}"
+  [[ "$wait" =~ ^[0-9]+$ ]] || wait=30
+  echo -e "${YELLOW}PSP no detectada.${NC}" >&2
+  echo -e "Conéctala en modo USB (△ → Power and USB → USB mode)." >&2
+  echo -e "Si ya está conectada, móntala: udisksctl mount -b /dev/sdX1" >&2
+  echo -e "Esperando ${wait}s; pulsa Ctrl+C para omitir." >&2
+  deadline=$((SECONDS + wait))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 2
+    root="$(find_psp_root)"
+    if [ -n "$root" ]; then
+      printf '%s\n' "$root"
+      return 0
+    fi
   done
+  echo -e "${YELLOW}No se detectó la PSP.${NC}" >&2
+  return 1
+}
+
+# ─────────────────────────────────────────────
+# CARGA EN LA PSP (NOMBRES Y RUTAS POR TIPO)
+# ─────────────────────────────────────────────
+install_processed() {
+  local type="$1" src="$2" thumb="${3:-}" root key dest dir moved resp
+
+  case "$type" in
+    gba | ps1)
+      [ -d "$src" ] && [ -f "$src/EBOOT.PBP" ] || {
+        echo -e "${RED}❌ No es una carpeta de juego válida: $src${NC}" >&2
+        return 1
+      }
+      ;;
+    video)
+      [ -f "$src" ] || {
+        echo -e "${RED}❌ No existe el vídeo: $src${NC}" >&2
+        return 1
+      }
+      case "${src,,}" in
+        *.mp4) ;;
+        *)
+          echo -e "${RED}❌ Para cargar vídeo usa un .mp4 ya procesado: $src${NC}" >&2
+          return 1
+          ;;
+      esac
+      if [ -z "$thumb" ] || [ ! -f "$thumb" ]; then
+        thumb="${src%.*}.thm"
+        [ -f "$thumb" ] || thumb="${src%.*}.THM"
+      fi
+      ;;
+    *)
+      echo -e "${RED}❌ Tipo desconocido: $type${NC}" >&2
+      return 1
+      ;;
+  esac
+
+  echo ""
+  case "$type" in
+    gba) echo -e "${YELLOW}¿Copiar a PSP/GAME y marcarlo como Juego en psp5? [s/N]:${NC}" ;;
+    ps1) echo -e "${YELLOW}¿Copiar a PSP/GAME? [s/N]:${NC}" ;;
+    video) echo -e "${YELLOW}¿Copiar a VIDEO? [s/N]:${NC}" ;;
+  esac
+  read -r resp || return 1
+  [[ "${resp,,}" == "s" ]] || return 1
+
+  if [ -n "${PSP_DETECTED_ROOT:-}" ] && [ -d "$PSP_DETECTED_ROOT/PSP/GAME" ]; then
+    root="$PSP_DETECTED_ROOT"
+  else
+    root="$(wait_for_psp)" || return 1
+    PSP_DETECTED_ROOT="$root"
+  fi
+  echo -e "${BOLD}PSP detectada en:${NC} $root"
+
+  if [ "$type" = video ]; then
+    dir="$root/VIDEO"
+    mkdir -p "$dir" || return 1
+    dest="$dir/$(basename "$src")"
+    cp "$src" "$dest" || return 1
+    if [ -f "$thumb" ]; then
+      cp "$thumb" "${dest%.*}.thm" || return 1
+    else
+      echo -e "${YELLOW}⚠️  Sin miniatura .thm; el vídeo se copia igual.${NC}" >&2
+    fi
+    echo -e "${GREEN}✅ Copiado a $dest${NC}"
+  else
+    key="$(basename "$src")"
+    dest="$root/PSP/GAME/$key"
+    mkdir -p "$root/PSP/GAME" || return 1
+    cp -rT "$src" "$dest" || return 1
+    if [ "$type" = gba ]; then
+      mkdir -p "$root/PSP5" || return 1
+      moved="$root/PSP5/moved.txt"
+      if ! grep -Fxq "$key" "$moved" 2>/dev/null; then
+        printf '%s\n' "$key" >> "$moved" || return 1
+      fi
+      echo -e "${GREEN}✅ Copiado a $dest y marcado en PSP5/moved.txt${NC}"
+    else
+      echo -e "${GREEN}✅ Copiado a $dest${NC}"
+    fi
+  fi
   sync
+  log_line "carga tipo=$type origen=$src destino=$dest"
   echo -e "   Reinicia psp5 (o el PSP) para que lo detecte."
   return 0
 }
 
-# ─────────────────────────────────────────────
-# INSTALAR VÍDEO EN LA PSP
-# ─────────────────────────────────────────────
-install_video() {
-  local salida="$1" miniatura="$2" root dir n dest
-  root="$(find_psp_root)"
-  [ -n "$root" ] || return 1
-  dir="$root/MP_ROOT/100MNV01"
-  mkdir -p "$dir" || return 1
-  echo ""
-  echo -e "${BOLD}PSP detectada en:${NC} $root"
-  echo -e "${YELLOW}¿Copiar a MP_ROOT/100MNV01? [s/N]:${NC} "
-  read -r INSTALL_VIDEO
-  [[ "${INSTALL_VIDEO,,}" == "s" ]] || return 1
-  n=1
-  while [ -e "$dir/M4V$(printf '%05d' "$n").MP4" ]; do
-    n=$((n + 1))
-    if [ "$n" -gt 99999 ]; then
-      echo -e "${RED}❌ No hay nombres M4V disponibles.${NC}"
-      return 1
-    fi
-  done
-  dest="$dir/M4V$(printf '%05d' "$n").MP4"
-  cp "$OUTPUT_DIR/$salida" "$dest" || return 1
-  if [ -f "$OUTPUT_DIR/$miniatura" ]; then
-    cp "$OUTPUT_DIR/$miniatura" "${dest%.MP4}.THM" || return 1
-  fi
-  echo -e "${GREEN}✅ Copiado a $dest${NC}"
-  sync
-  echo -e "   Reinicia psp5 (o el PSP) para que lo detecte."
-  return 0
+usage() {
+  cat <<EOF
+Uso:
+  ./psp_factory.sh
+      Convierte un archivo de games/.
+
+  ./psp_factory.sh --install <tipo> <ruta>
+  ./psp_factory.sh --cargar  <tipo> <ruta>
+      Copia a la PSP algo ya procesado, sin reconvertir.
+
+      Tipos y destino:
+        gba    -> PSP/GAME/<carpeta> + PSP5/moved.txt
+        ps1    -> PSP/GAME/<carpeta>
+        video  -> VIDEO/<nombre>.mp4 (+ .thm)
+
+      Ejemplos:
+        ./psp_factory.sh --install gba "games/procesados/POKEMON EMERBPES"
+        ./psp_factory.sh --install ps1 "games/procesados/SLUS00106"
+        ./psp_factory.sh --install video "games/procesados/video_psp.mp4"
+
+      Variables:
+        PSP_ROOT=/media/jhonayo/disk
+        PSP_MOUNT_WAIT=60   (segundos de espera; por defecto 30; 0 = no esperar)
+EOF
 }
 
 trap 'log_line "error inesperado archivo=${ARCHIVO:-?}"; fix_permissions; echo ""; echo "❌ Error inesperado en línea $LINENO. Proceso interrumpido."' ERR
@@ -132,6 +223,64 @@ trap 'log_line "error inesperado archivo=${ARCHIVO:-?}"; fix_permissions; echo "
 # CARPETAS DE TRABAJO (se crean si no existen)
 # ─────────────────────────────────────────────
 mkdir -p "$GAMES_DIR" "$OUTPUT_DIR"
+
+# ─────────────────────────────────────────────
+# MODO CARGA (--install / --cargar)
+# ─────────────────────────────────────────────
+MODE="convert"
+INSTALL_TYPE=""
+INSTALL_SOURCE=""
+
+if [ $# -gt 0 ]; then
+  case "$1" in
+    --install | --cargar)
+      MODE="install"
+      shift
+      if [ $# -lt 2 ]; then
+        echo -e "${RED}❌ Faltan argumentos para --install.${NC}" >&2
+        usage >&2
+        exit 1
+      fi
+      INSTALL_TYPE="${1,,}"
+      INSTALL_SOURCE="$2"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo -e "${RED}❌ Opción no reconocida: $1${NC}" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ "$MODE" = "install" ]; then
+  case "$INSTALL_TYPE" in
+    gba | ps1 | video) ;;
+    *)
+      echo -e "${RED}❌ Tipo inválido: $INSTALL_TYPE (usa gba, ps1 o video).${NC}" >&2
+      exit 1
+      ;;
+  esac
+  if [ -e "$INSTALL_SOURCE" ]; then
+    SRC="$INSTALL_SOURCE"
+  elif [ -e "$OUTPUT_DIR/$INSTALL_SOURCE" ]; then
+    SRC="$OUTPUT_DIR/$INSTALL_SOURCE"
+  else
+    echo -e "${RED}❌ No existe: $INSTALL_SOURCE${NC}" >&2
+    exit 1
+  fi
+  if install_processed "$INSTALL_TYPE" "$SRC"; then
+    exit 0
+  else
+    echo -e "${RED}❌ No se pudo cargar en la PSP.${NC}" >&2
+    echo -e "   Revisa el mensaje anterior o conecta la PSP en modo USB." >&2
+    exit 1
+  fi
+fi
 
 # ─────────────────────────────────────────────
 # LISTAR ARCHIVOS SOPORTADOS
@@ -302,32 +451,16 @@ gba)
     done
   fi
 
-  # Si la PSP está montada, ofrecer copiarla y marcarla como Juego.
-  # PSP_ROOT se puede forzar por entorno si el montaje está en otra ruta.
-  PSP_ROOT="$(find_psp_root)"
-  if [ -n "$PSP_ROOT" ] && [ ${#NEW_DIRS[@]} -gt 0 ]; then
-    echo ""
-    echo -e "${BOLD}PSP detectada en:${NC} $PSP_ROOT"
-    echo -e "${YELLOW}¿Copiar a PSP/GAME y marcarlo como Juego en psp5? [s/N]:${NC} "
-    read -r INSTALL_RESP
-    if [[ "${INSTALL_RESP,,}" == "s" ]]; then
-      for REL in "${NEW_DIRS[@]}"; do
-        KEY="$(basename "$REL")"
-        DST="$PSP_ROOT/PSP/GAME/$KEY"
-        mkdir -p "$PSP_ROOT/PSP/GAME" "$PSP_ROOT/PSP5"
-        cp -rT "$OUTPUT_DIR/$REL" "$DST"
-        MOVED="$PSP_ROOT/PSP5/moved.txt"
-        if ! grep -Fxq "$KEY" "$MOVED" 2>/dev/null; then
-          printf '%s\n' "$KEY" >> "$MOVED"
-        fi
-        echo -e "${GREEN}✅ Copiado a $DST y marcado en PSP5/moved.txt${NC}"
-      done
-      sync
-      INSTALADO="si"
-      echo -e "   Reinicia psp5 (o el PSP) para que lo detecte."
-    else
-      echo -e "   Copia la carpeta generada en ${BOLD}games/procesados/${NC} a ${BOLD}/PSP/GAME/${NC}."
-    fi
+  # Carga en la PSP: GBA y PS1 comparten destino; solo GBA se marca en moved.txt.
+  if [ ${#NEW_DIRS[@]} -gt 0 ]; then
+    INSTALADO="no"
+    for REL in "${NEW_DIRS[@]}"; do
+      if install_processed gba "$OUTPUT_DIR/$REL"; then
+        INSTALADO="si"
+      else
+        echo -e "   Cárgala después con: ${BOLD}./psp_factory.sh --install gba \"games/procesados/$REL\"${NC}"
+      fi
+    done
   else
     echo -e "   Copia la carpeta generada en ${BOLD}games/procesados/${NC} a ${BOLD}/PSP/GAME/${NC} en tu memoria."
   fi
@@ -354,28 +487,37 @@ mp4 | mkv)
 
   if docker run --rm -v "$GAMES_DIR:/app/games" psp-factory \
     bash -c "
-                ffmpeg -i \"/app/games/$ARCHIVO\" \
+                ffmpeg -y -i \"/app/games/$ARCHIVO\" \
                     -c:v libx264 -profile:v main -level 2.1 \
-                    -s 480x272 -pix_fmt yuv420p \
+                    -vf \"scale=480:272,setsar=1\" -pix_fmt yuv420p \
                     -x264-params 'ref=3:bframes=1' \
                     -crf 20 -maxrate 500k -bufsize 2M \
                     -c:a aac -b:a 128k -ar 44100 -ac 2 \
                     -f mp4 \"/app/games/procesados/$SALIDA\" && \
-                ffmpeg -i \"/app/games/$ARCHIVO\" \
-                    -ss 00:02:00 -vframes 1 -s 160x120 -f image2 \"/app/games/procesados/$MINIATURA\"
+                ffmpeg -y -i \"/app/games/$ARCHIVO\" \
+                    -ss 00:02:00 -vframes 1 -s 160x120 -f image2 -update 1 \"/app/games/procesados/$MINIATURA\"
             "; then
+    if [ ! -s "$OUTPUT_DIR/$SALIDA" ]; then
+      echo ""
+      echo -e "${RED}❌ No se generó el MP4; revisa el error de ffmpeg.${NC}"
+      log_line "error archivo=$ARCHIVO tipo=$EXT"
+      exit 1
+    fi
+    if [ ! -s "$OUTPUT_DIR/$MINIATURA" ]; then
+      echo -e "${YELLOW}⚠️  No se generó la miniatura; el vídeo sí.${NC}"
+    fi
     echo ""
     echo -e "${GREEN}✅ Video convertido correctamente.${NC}"
     echo -e "   Archivo: ${BOLD}games/procesados/$SALIDA${NC}"
     echo -e "   Miniatura: ${BOLD}games/procesados/$MINIATURA${NC}"
 
-    if install_video "$SALIDA" "$MINIATURA"; then
+    if install_processed video "$OUTPUT_DIR/$SALIDA" "$OUTPUT_DIR/$MINIATURA"; then
       INSTALADO="si"
     else
       INSTALADO="no"
       echo ""
-      echo -e "   Coloca el video en ${BOLD}/MP_ROOT/100MNV01/${NC} en tu memoria PSP."
-      echo -e "   Renómbralo como ${BOLD}M4V00001.MP4${NC} (o M4V00002, etc.)"
+      echo -e "   Colócalo en ${BOLD}/VIDEO/${NC} o cárgalo después con:"
+      echo -e "   ${BOLD}./psp_factory.sh --install video \"games/procesados/$SALIDA\"${NC}"
     fi
     log_line "video archivo=$ARCHIVO salida=games/procesados/$SALIDA miniatura=games/procesados/$MINIATURA instalado=$INSTALADO"
   else
@@ -411,11 +553,13 @@ bin | cue)
       log_line "ps1 archivo=$ARCHIVO salida=desconocida instalado=no"
     else
       INSTALADO="no"
-      if install_ps1; then
-        INSTALADO="si"
-      else
-        echo -e "   Copia la carpeta generada en ${BOLD}games/procesados/${NC} a ${BOLD}/PSP/GAME/${NC} en tu memoria."
-      fi
+      for REL in "${NEW_DIRS[@]}"; do
+        if install_processed ps1 "$OUTPUT_DIR/$REL"; then
+          INSTALADO="si"
+        else
+          echo -e "   Cárgala después con: ${BOLD}./psp_factory.sh --install ps1 \"games/procesados/$REL\"${NC}"
+        fi
+      done
       for REL in "${NEW_DIRS[@]}"; do
         log_line "ps1 archivo=$ARCHIVO salida=games/procesados/$REL instalado=$INSTALADO"
       done

@@ -112,8 +112,11 @@ El script muestra los archivos de `games/`, pide elegir uno y luego pregunta:
 1. Si quieres reconstruir la imagen Docker (normalmente `n`).
 2. Si quieres añadir imágenes personalizadas (GBA).
 3. Un título opcional para psp5 (vacío = automático).
-4. Al terminar, si detecta la PSP montada, si quieres copiarlo a la PSP
-   (GBA/PS1 a `PSP/GAME`; vídeo a `MP_ROOT/100MNV01`).
+4. Al terminar, si detecta la PSP montada, si quieres cargarlo (GBA/PS1 a
+   `PSP/GAME`; vídeo a `VIDEO`). Si no la detecta, espera 30 s y te muestra el
+   comando para hacerlo después.
+5. Si no lo cargaste, usa `--install <tipo> <ruta>` sin reconvertir (ver
+   [Carga en la PSP](#carga-en-la-psp)).
 
 ## Formatos y flujo
 
@@ -132,7 +135,8 @@ El script muestra los archivos de `games/`, pide elegir uno y luego pregunta:
      homebrew;
    - es idempotente: ejecutarlo otra vez deja los mismos bytes.
 3. Si aceptas el prompt final, el script copia `games/procesados/<carpeta>` a
-   `PSP/GAME/<carpeta>/` y añade `<carpeta>` a `PSP5/moved.txt`.
+   `PSP/GAME/<carpeta>/` y añade `<carpeta>` a `PSP5/moved.txt`. Si no,
+   puedes cargarlo después con `--install gba`.
 
 No renombres la carpeta generada: psp5 usa su nombre como clave para la
 carátula (`PSP5/covers/<carpeta>.ico/.bg`) y para `moved.txt`.
@@ -140,16 +144,22 @@ carátula (`PSP5/covers/<carpeta>.ico/.bg`) y para `moved.txt`.
 ### PS1 (`.bin`, `.cue`)
 
 `pop-fe` genera la carpeta del juego en `games/procesados/`. Si hay PSP
-montada, el script ofrece copiarla a `PSP/GAME/`; si no, cópiala a mano. Estos
-juegos tienen `CATEGORY=ME`, así que psp5 los muestra como **PS1** y los lanza
-por POPS.
+montada, el script ofrece copiarla a `PSP/GAME/`; si no, cópiala a mano o con
+`--install ps1`. Estos juegos tienen `CATEGORY=ME`, así que psp5 los muestra
+como **PS1** y los lanza por POPS.
 
 ### Vídeo (`.mp4`, `.mkv`)
 
-`ffmpeg` genera en `games/procesados/` un MP4 480×272 y una miniatura `.thm`.
-Si hay PSP montada, el script ofrece copiarlo a `MP_ROOT/100MNV01/` con el
-siguiente nombre libre (`M4V00001.MP4`, `M4V00002`, etc.) y su `.THM`. Si no,
-copia el MP4 a mano y renómbralo.
+`ffmpeg` genera en `games/procesados/` un MP4 480×272 (H.264 Main + AAC, SAR
+1:1) y una miniatura `.thm`. Si hay PSP montada, el script ofrece copiarlo a la
+carpeta `VIDEO/` de la memory stick conservando el nombre (`<nombre>.mp4` +
+`<nombre>.thm`). Si no, copia el MP4 a mano o usa `--install video`.
+
+Evita la ruta antigua `MP_ROOT/100MNV01/M4Vxxxxx.MP4`: es el formato *Memory
+Stick Video* y un MP4 estándar de ffmpeg puede ser rechazado con «el tipo de
+datos no es compatible» aunque el códec sea correcto. `VIDEO/` (firmware 2.80+)
+acepta MP4 H.264 normales y cualquier nombre de archivo; es la misma carpeta
+donde funciona `cap1_psp.mp4`.
 
 ## Compatibilidad con psp5
 
@@ -195,34 +205,77 @@ recompilarlo en cada actualización; no se hace en este proyecto.
 |---|---|
 | GBA, homebrew, PSN y PS1 | `PSP/GAME/<carpeta>/` |
 | PSP ISO/CSO/ZSO | `ISO/` (máximo una subcarpeta) |
-| Vídeo MP4 | `MP_ROOT/100MNV01/` |
+| Vídeo MP4 | `VIDEO/` |
 | Música | `MUSIC/` |
 
-## Instalación automática en la PSP
+## Carga en la PSP
 
-Al terminar una conversión, si el script detecta la PSP montada (o si defines
-`PSP_ROOT`), ofrece instalarla:
+La carga está centralizada: el script elige el destino y el nombre según el
+tipo de archivo. Al terminar una conversión pregunta si quieres cargarlo; si la
+PSP no está montada, espera 30 s (solo si hay terminal) y, si no aparece, te
+deja el comando para hacerlo después.
+
+| Tipo | Destino | Nombre / extra |
+|---|---|---|
+| GBA | `<PSP>/PSP/GAME/` | `<carpeta>` + clave en `PSP5/moved.txt` |
+| PS1 | `<PSP>/PSP/GAME/` | `<carpeta>` (sin `moved.txt`) |
+| Vídeo | `<PSP>/VIDEO/` | `<nombre>.mp4` + `<nombre>.thm` |
+
+### Al terminar la conversión
 
 - **GBA:** copia `games/procesados/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>`,
   añade la clave a `<PSP>/PSP5/moved.txt` y ejecuta `sync`. Así aparece
   directamente en **Juegos**.
 - **PS1:** copia `games/procesados/<carpeta>` a `<PSP>/PSP/GAME/<carpeta>`.
   No toca `moved.txt`: los POPS ya se muestran en **Juegos**.
-- **Vídeo:** copia el MP4 a `<PSP>/MP_ROOT/100MNV01/M4Vxxxxx.MP4` (el
-  siguiente número libre) y la miniatura como `M4Vxxxxx.THM`.
+- **Vídeo:** copia `games/procesados/<nombre>.mp4` a `<PSP>/VIDEO/<nombre>.mp4`
+  y la miniatura como `<nombre>.thm`. Conserva el nombre; si ya existe, lo
+  reemplaza. No usa `M4Vxxxxx` ni `MP_ROOT`.
 
 La copia usa `cp -rT` para los directorios: fusiona el contenido y no elimina
 archivos que ya estén en el destino y no formen parte del paquete. Después hay
 que reiniciar psp5 (o el PSP) para que lo detecte.
 
-Para forzar la ruta de montaje:
+### Cargar después (sin reconvertir)
+
+Si la PSP no estaba conectada o estaba suspendida, no hace falta volver a
+convertir:
 
 ```bash
-PSP_ROOT=/run/media/jhonayo/PSP ./psp_factory.sh
+./psp_factory.sh --install gba "games/procesados/POKEMON EMERBPES"
+./psp_factory.sh --install ps1 "games/procesados/SLUS00106"
+./psp_factory.sh --install video "games/procesados/video_psp.mp4"
 ```
 
-En psp5, el modo USB se activa con **△ → Power and USB → USB mode** y se sale
-con **○**.
+`--cargar` es un alias de `--install`. La ruta puede ser relativa a
+`games/procesados/` (por ejemplo `--install gba "POKEMON EMERBPES"`). Para
+vídeo, la miniatura se busca sola (`<nombre>.thm`); si no existe, copia solo el
+MP4. El modo carga no usa Docker ni reconvierte nada.
+
+### Montaje y espera
+
+- En psp5: **△ → Power and USB → USB mode**; se sale con **○**.
+- Si la consola está suspendida o no está en modo USB, el host no ve la stick.
+  Despiértala y activa USB antes de cargar.
+- Que aparezca en `lsusb` no basta: la partición debe estar montada. Comprueba
+  con `lsblk -f` y monta la FAT32 de la PSP:
+
+  ```bash
+  udisksctl mount -b /dev/sdb1
+  ```
+
+  Ajusta `sdb1` al dispositivo real. El script solo detecta sticks ya montadas;
+  si no aparece, revisa `findmnt` y usa `PSP_ROOT`.
+- La detección busca `PSP/GAME` o los marcadores `MSTK_PRO.IND`/`MEMSTICK.IND`
+  en `/media/$USER/disk`, `/media/$USER/*` y `/run/media/$USER/*`.
+- `PSP_ROOT` fuerza la ruta:
+
+  ```bash
+  PSP_ROOT=/media/jhonayo/disk ./psp_factory.sh --install video "..."
+  ```
+
+- `PSP_MOUNT_WAIT=60` cambia la espera (30 s por defecto en terminal; `0` la
+  desactiva). Con entrada no interactiva (tubería) no espera.
 
 ## Registro de conversiones
 
@@ -231,13 +284,17 @@ mensaje). Sirve para saber qué se generó, con qué título y si se instaló:
 
 ```text
 2026-10-22 12:34:56	inicio archivo=pokemon.gba tipo=gba
+2026-10-22 12:35:10	carga tipo=gba origen=games/procesados/POKEMON EMERBPES destino=/media/jhonayo/disk/PSP/GAME/POKEMON EMERBPES
 2026-10-22 12:35:10	gba archivo=pokemon.gba salida=games/procesados/POKEMON EMERBPES titulo=auto adaptado=si instalado=si
 2026-10-22 12:36:02	ps1 archivo=juego.cue salida=games/procesados/SLUS00106 instalado=si
+2026-10-22 12:37:20	carga tipo=video origen=games/procesados/video_psp.mp4 destino=/media/jhonayo/disk/VIDEO/video_psp.mp4
 2026-10-22 12:37:20	video archivo=video.mp4 salida=games/procesados/video_psp.mp4 miniatura=games/procesados/video_psp.thm instalado=si
 ```
 
-El archivo está dentro de `games/`, así que no se versiona. No se rota
-automáticamente; si crece demasiado, bórralo o vacíalo.
+Las cargas (automáticas o con `--install`) añaden una línea
+`carga tipo=... origen=... destino=...`. El archivo está dentro de `games/`,
+así que no se versiona. No se rota automáticamente; si crece demasiado,
+bórralo o vacíalo.
 
 ## Títulos personalizados
 
@@ -342,8 +399,11 @@ No borres `games/` completo si quieres conservar los ROMs de entrada.
   salir con error). Si no puede, ejecuta
   `sudo chown -R "$USER:$USER" games`.
 - **No sé qué se generó**: revisa `games/procesados/.log`.
-- **No detecta la PSP**: compruébala montada y que exista `<PSP>/PSP/GAME`, o
-  define `PSP_ROOT`. En psp5, activa USB con △ → Power and USB.
+- **No detecta la PSP**: compruébala montada, que no esté suspendida y que
+  exista `<PSP>/PSP/GAME` (o los marcadores `MSTK_PRO.IND`/`MEMSTICK.IND`), o
+  define `PSP_ROOT`. En psp5, activa USB con △ → Power and USB. Si ya
+  convertiste, usa `--install` para cargarlo después (ver
+  [Carga en la PSP](#carga-en-la-psp)).
 
 ## Verificación y desarrollo
 
