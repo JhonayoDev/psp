@@ -15,8 +15,59 @@ de GBA a psp5.
 - PSP con **ARK-4** o **ARK-5**, cable USB y memory stick.
 - psp5 instalado como app (`PSP/GAME/PSP5`) o como launcher de ARK.
 
-La primera vez, el script construye la imagen `psp-factory` si no existe. Esa
-imagen ya trae Python, Pillow, gba2psp, pop-fe, ffmpeg y TempGBA.
+La imagen `psp-factory` no se versiona: se construye desde el `Dockerfile` y
+trae Python, Pillow, gba2psp, pop-fe, ffmpeg y TempGBA. Si acabas de clonar el
+repositorio, constrúyela una vez (ver [Imagen Docker](#imagen-docker)); el
+script también la construye sola si detecta que falta.
+
+## Imagen Docker
+
+### Construirla o reconstruirla
+
+Desde la carpeta `psp/` (donde está el `Dockerfile`):
+
+```bash
+docker build -t psp-factory .
+```
+
+La primera construcción tarda varios minutos y necesita red: descarga la imagen
+base, instala Python, Pillow y ffmpeg, y clona gba2psp, pop-fe, TempGBA y
+atracdenc. Para reconstruir desde cero (por ejemplo, tras cambiar el
+`Dockerfile`):
+
+```bash
+docker build --no-cache -t psp-factory .
+```
+
+El script también puede reconstruirla: responde `s` a
+`¿Reconstruir imagen Docker?`. Para comprobar que existe:
+
+```bash
+docker image inspect psp-factory >/dev/null && echo "imagen OK"
+```
+
+Para borrarla y recrearla:
+
+```bash
+docker rmi psp-factory
+docker build -t psp-factory .
+```
+
+### Usarla
+
+El uso normal es el script, que monta `games/` dentro del contenedor:
+
+```bash
+mkdir -p games
+cp /ruta/mi-juego.gba games/
+./psp_factory.sh
+```
+
+Prueba rápida de que la imagen tiene las herramientas:
+
+```bash
+docker run --rm psp-factory bash -c 'python3 --version && ffmpeg -version | head -1'
+```
 
 ## Estructura
 
@@ -41,6 +92,14 @@ La carpeta antigua `psp_exchange/` ya no se usa; si la encuentras, puedes
 borrarla.
 
 ## Uso rápido
+
+Si es la primera vez (o acabas de clonar), construye la imagen:
+
+```bash
+docker build -t psp-factory .
+```
+
+Después:
 
 ```bash
 mkdir -p games
@@ -254,9 +313,13 @@ No borres `games/` completo si quieres conservar los ROMs de entrada.
 
 ## Solución de problemas
 
-- **`Unable to find image 'psp-factory'`**: la imagen no existe. El script la
-  construye sola; si falla, revisa Docker y la red, o ejecuta
-  `docker build -t psp-factory .`.
+- **`Unable to find image 'psp-factory'`**: la imagen no existe. Constrúyela
+  con `docker build -t psp-factory .` (ver
+  [Imagen Docker](#imagen-docker)). El script también la construye sola; si
+  falla, revisa Docker y la red.
+- **Error de permisos con Docker**: tu usuario debe poder usar Docker. Añádelo
+  al grupo y vuelve a iniciar sesión:
+  `sudo usermod -aG docker "$USER"`.
 - **No hay archivos en `games/`**: el script crea `games/` y
   `games/procesados/` y termina. Copia los archivos a `games/` (no a
   `games/procesados/`) y vuelve a ejecutarlo.
